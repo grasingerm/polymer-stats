@@ -25,6 +25,8 @@ Manifest.toml
 
 data*/
 data*/*
+results*/
+results*/*
 figs/
 figs/*
 archive/

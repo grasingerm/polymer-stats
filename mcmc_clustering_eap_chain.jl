@@ -8,6 +8,7 @@ using DecFP;
 using Quadmath;
 
 include(joinpath("inc", "eap_chain.jl"));
+include(joinpath("inc", "hardcore.jl"));
 include(joinpath("inc", "average.jl"));
 include(joinpath("inc", "acceptance.jl"));
 
@@ -85,9 +86,24 @@ s = ArgParseSettings();
 #    help = "trial moves with clustering"
 #    action = :store_true
   "--cluster-prob"
-    help = "probability of flipping a cluster"
+    help = "probability that a step is a cluster reflection (otherwise a local move)"
     arg_type = Float64;
     default = 0.5;
+  "--move-scheme"
+    help = "mixture (cluster OR local move; satisfies detailed balance) | combined (old: local move then cluster; biased)"
+    arg_type = String
+    default = "mixture"
+  "--hardcore"
+    help = "minimum monomer midpoint separation, units of mlen (0 disables)"
+    arg_type = Float64
+    default = 0.0
+  "--hardcore-pairs"
+    help = "pairs subject to the hard core: adjacent|all"
+    arg_type = String
+    default = "adjacent"
+  "--adapt-in-production"
+    help = "keep adapting step sizes after burn-in (not recommended)"
+    action = :store_true
   "--step-adjust-lb", "-L"
     help = "adjust step sizes if acc. ratio below this threshold"
     arg_type = Float64
@@ -124,9 +140,13 @@ s = ArgParseSettings();
     arg_type = String
     default = ""
   "--stepout", "-s"
-    help = "steps between storing microstates"
+    help = "steps between writing running averages (rolling.csv)"
     arg_type = Int
     default = 500
+  "--traj-stepout"
+    help = "steps between storing microstates (trajectory.csv); -1 = same as --stepout, 0 = never"
+    arg_type = Int
+    default = -1
   "--numeric-type"
     help = "numerical data type for averaging (float64|float128|dec128|big)"
     arg_type = String
@@ -165,6 +185,18 @@ end
 
 function mcmc(nsteps::Int, pargs)
   chain = EAPChain(pargs);
+  if pargs["hardcore"] > 0
+    pargs["hardcore-pairs"] in ("adjacent", "all") ||
+      error("hardcore-pairs must be adjacent|all");
+    chain.UFunction = HardcoreEnergy(chain.UFunction,
+                                     pargs["hardcore"] * pargs["mlen"],
+                                     pargs["hardcore-pairs"] == "all");
+    chain.U = U(chain);
+    if !isfinite(chain.U)
+      hardcore_start!(chain, pargs["hardcore"] * pargs["mlen"],
+                      pargs["hardcore-pairs"] == "all");
+    end
+  end
   return mcmc(nsteps, pargs, chain);
 end
 
@@ -250,11 +282,17 @@ function mcmc(nsteps::Int, pargs, chain::EAPChain)
                        avgconss(chain -> map(x -> x*x, chain_μ(chain)), chain)
                       ]);
 
-  outfile = open("$(pargs["prefix"])_trajectory.csv", "w");
-  writedlm(outfile, hcat(["step" "r1" "r2" "r3" "p1" "p2" "p3" "U"], 
-                         reshape(vcat(reshape(["phi$i" for i=1:n(chain)], 1, :), reshape(["theta$i" for i=1:n(chain)], 1, :)), 1, :), 
-                         reshape(vcat(reshape(["mux$i" for i=1:n(chain)], 1, :), reshape(["muy$i" for i=1:n(chain)], 1, :), reshape(["muz$i" for i=1:n(chain)], 1, :)), 1, :)), 
-           ',');
+  traj_stepout = pargs["traj-stepout"] < 0 ? pargs["stepout"] : pargs["traj-stepout"];
+  outfile = if traj_stepout > 0
+    f = open("$(pargs["prefix"])_trajectory.csv", "w");
+    writedlm(f, hcat(["step" "r1" "r2" "r3" "p1" "p2" "p3" "U"],
+                     reshape(vcat(reshape(["phi$i" for i=1:n(chain)], 1, :), reshape(["theta$i" for i=1:n(chain)], 1, :)), 1, :),
+                     reshape(vcat(reshape(["mux$i" for i=1:n(chain)], 1, :), reshape(["muy$i" for i=1:n(chain)], 1, :), reshape(["muz$i" for i=1:n(chain)], 1, :)), 1, :)),
+             ',');
+    f
+  else
+    nothing
+  end;
   rollfile = open("$(pargs["prefix"])_rolling.csv", "w");
   writedlm(rollfile, ["step" "r1" "r2" "r3" "r1sq" "r2sq" "r3sq" "rsq" "p1" "p2" "p3" "p1sq" "p2sq" "p3sq" "psq" "U" "Usq" "Ealign" "psi"], ',');
 
@@ -269,8 +307,19 @@ function mcmc(nsteps::Int, pargs, chain::EAPChain)
     dϕ = rand(dϕ_dist);
     dθ = rand(dθ_dist);
     trial_chain = EAPChain(chain);
-    successful = move!(trial_chain, idx, dϕ, dθ);
-    α = cluster_flip!(trial_chain, idx; ϵflip = pargs["cluster-prob"]);
+    if pargs["move-scheme"] == "combined"
+      # original scheme: the Hastings factor returned by cluster_flip! omits the
+      # change in the bond probabilities caused by the local perturbation, so
+      # this composite move does not satisfy detailed balance
+      successful = move!(trial_chain, idx, dϕ, dθ);
+      α = cluster_flip!(trial_chain, idx; ϵflip = 1 - pargs["cluster-prob"]);
+    elseif rand() < pargs["cluster-prob"]
+      successful = true;
+      α = cluster_flip!(trial_chain, idx; ϵflip = 0.0);   # always reflect a cluster
+    else
+      successful = move!(trial_chain, idx, dϕ, dθ);
+      α = 1.0;
+    end
     if successful && acceptor(trial_chain, rand(); α = α)
       chain = trial_chain;
       nacc += 1;
@@ -309,15 +358,17 @@ function mcmc(nsteps::Int, pargs, chain::EAPChain)
 
     foreach(a -> record!(a, chain), scalar_averagers);
     foreach(a -> record!(a, chain), vector_averagers);
-    if step % pargs["stepout"] == 0
-      writedlm(outfile, 
-               hcat(step, transpose(chain.r), 
-                    transpose(chain_μ(chain)), chain.U, 
+    if outfile !== nothing && step % traj_stepout == 0
+      writedlm(outfile,
+               hcat(step, transpose(chain.r),
+                    transpose(chain_μ(chain)), chain.U,
                     reshape(vcat(transpose(chain.ϕs), transpose(chain.θs)), 1, :),
                     reshape(chain.μs, 1, :)
-                   ), 
+                   ),
                ',');
-      writedlm(rollfile, 
+    end
+    if step % pargs["stepout"] == 0
+      writedlm(rollfile,
                hcat(
                     step,
                     transpose(get_avg(vector_averagers[1])), # r
@@ -337,11 +388,11 @@ function mcmc(nsteps::Int, pargs, chain::EAPChain)
   
   end # steps
 
-  AR = nacc_total / pargs["num-steps"];
+  AR = nacc_total / max(nsteps, 1);
   @info "total time elapsed: $(time() - start)";
   @info "acceptance rate: $AR";
 
-  close(outfile);
+  outfile !== nothing && close(outfile);
   close(rollfile);
 
   # save adjusted step size
@@ -363,27 +414,36 @@ end
   =#
 else
   kT_multipliers = eval(Meta.parse(pargs["burn-schedule"]));
+  kT_base = pargs["kT"];
+  # one argument dict carried through all burn-in stages, so step sizes adapted
+  # in one stage are inherited by the next (previously each stage reset them)
+  stage_args = copy(pargs);
   burned_in_chain = if length(kT_multipliers) > 0
-      kT_base = pargs["kT"];
-      burnargs = copy(pargs);
-      burnargs["kT"] = kT_base * kT_multipliers[1];
-      mcmc(pargs["burn-in"], burnargs)[1];
+      stage_args["kT"] = kT_base * kT_multipliers[1];
+      mcmc(pargs["burn-in"], stage_args)[1];
   else
-      mcmc(0, pargs)[1];
+      mcmc(0, stage_args)[1];
   end
 
   if length(kT_multipliers) > 1
       for kT_mult in kT_multipliers[2:end]
           global burned_in_chain
-          local burnargs = copy(pargs);
-          burnargs["kT"] = kT_base * kT_mult;
-          burned_in_chain.kT = burnargs["kT"];
-          burned_in_chain = mcmc(pargs["burn-in"], burnargs, burned_in_chain)[1];
+          stage_args["kT"] = kT_base * kT_mult;
+          burned_in_chain.kT = stage_args["kT"];
+          burned_in_chain = mcmc(pargs["burn-in"], stage_args, burned_in_chain)[1];
       end
   end
 
-  burned_in_chain.kT = pargs["kT"];
-  mcmc(pargs["num-steps"], pargs, burned_in_chain);
+  # production: start from the adapted step sizes and (by default) stop adapting,
+  # since adaptation that never diminishes breaks the stationarity guarantee
+  prod_args = copy(pargs);
+  prod_args["phi-step"] = stage_args["phi-step"];
+  prod_args["theta-step"] = stage_args["theta-step"];
+  if !pargs["adapt-in-production"]
+    prod_args["step-adjust-scale"] = 1.0;
+  end
+  burned_in_chain.kT = kT_base;
+  mcmc(pargs["num-steps"], prod_args, burned_in_chain);
 end
 
 println("<r>    =   $(get_avg(vas[1]))");

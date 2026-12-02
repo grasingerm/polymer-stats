@@ -11,7 +11,8 @@ import Pkg;
                   "Optim";
                   "NLopt";
                   "Cubature";
-                  "Glob"
+                  "Glob";
+                  "FastGaussQuadrature"
                  ]);
 
 foreach(Pkg.add, depends);
