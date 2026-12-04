@@ -25,7 +25,7 @@ using LinearAlgebra
 using Printf
 using Dates
 
-include(joinpath(@__DIR__, "..", "inc", "quadrature.jl"))
+include(joinpath(@__DIR__, "inc", "quadrature.jl"))
 include(joinpath(@__DIR__, "studies.jl"))
 
 s = ArgParseSettings(description = "Run the paper's simulation studies")
